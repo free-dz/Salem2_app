@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   View,
   Text,
@@ -10,7 +10,7 @@ import {
   TextInput,
   Alert,
 } from 'react-native';
-import { router, useLocalSearchParams } from 'expo-router';
+import { router, useLocalSearchParams, useFocusEffect } from 'expo-router';
 import { Package, TrendingUp, TrendingDown, Search, Pencil, ArrowLeft, Trash2, Percent } from 'lucide-react-native';
 import { supabase } from '../lib/supabase';
 import { getCurrentUserId, signInAnonymously } from '../lib/auth';
@@ -24,12 +24,60 @@ export default function ProductsScreen() {
   const [error, setError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [languageFilter, setLanguageFilter] = useState<'all' | 'arabic' | 'foreign'>('all');
 
   useEffect(() => {
     initializeAndFetch();
   }, []);
 
-  // Filter products based on search query and price filter
+  // Refresh data when screen comes into focus
+  useFocusEffect(
+    useCallback(() => {
+      // Refresh data when returning to this screen (silently, without loading indicator)
+      const refreshSilently = async () => {
+        try {
+          setError(null);
+
+          const supabaseUrl = process.env.EXPO_PUBLIC_SUPABASE_URL;
+          if (!supabaseUrl || supabaseUrl.includes('placeholder')) {
+            return;
+          }
+
+          let userId = await getCurrentUserId();
+          if (!userId) {
+            userId = await signInAnonymously();
+          }
+
+          if (!userId) return;
+
+          const { data, error: fetchError } = await supabase
+            .from('products')
+            .select('*')
+            .eq('user_id', userId)
+            .order('updated_at', { ascending: false });
+
+          if (!fetchError && data) {
+            setProducts(data || []);
+          }
+        } catch (err) {
+          console.error('Error refreshing data:', err);
+        }
+      };
+
+      // Only refresh if we already have data (to avoid double loading on initial mount)
+      if (products.length > 0) {
+        refreshSilently();
+      }
+    }, [products.length])
+  );
+
+  // Check if product name contains Arabic characters
+  const isArabic = (text: string): boolean => {
+    const arabicRegex = /[\u0600-\u06FF]/;
+    return arabicRegex.test(text);
+  };
+
+  // Filter products based on search query, price filter, and language filter
   const filteredProducts = useMemo(() => {
     let filtered = products;
 
@@ -52,6 +100,19 @@ export default function ProductsScreen() {
       });
     }
 
+    // Apply language filter
+    if (languageFilter !== 'all') {
+      filtered = filtered.filter((product) => {
+        const hasArabic = isArabic(product.name);
+        if (languageFilter === 'arabic') {
+          return hasArabic;
+        } else if (languageFilter === 'foreign') {
+          return !hasArabic;
+        }
+        return true;
+      });
+    }
+
     // Apply search query filter
     if (searchQuery.trim()) {
       const query = searchQuery.toLowerCase().trim();
@@ -61,7 +122,7 @@ export default function ProductsScreen() {
     }
 
     return filtered;
-  }, [products, searchQuery, params.filter]);
+  }, [products, searchQuery, params.filter, languageFilter]);
 
   // Calculate statistics for filtered products
   const stats = useMemo(() => {
@@ -100,7 +161,7 @@ export default function ProductsScreen() {
       }
 
       if (!userId) {
-        setError('Unable to authenticate');
+        setError('تعذر التحقق من الهوية');
         setProducts([]);
         setLoading(false);
         return;
@@ -141,7 +202,7 @@ export default function ProductsScreen() {
       }
     } catch (err: any) {
       console.error('Error fetching products:', err);
-      setError(err.message || 'Failed to load products');
+      setError(err.message || 'فشل تحميل المنتجات');
       setProducts([]);
     } finally {
       setLoading(false);
@@ -150,21 +211,24 @@ export default function ProductsScreen() {
 
   const onRefresh = async () => {
     setRefreshing(true);
-    await initializeAndFetch();
-    setRefreshing(false);
+    try {
+      await initializeAndFetch();
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   const handleDeleteProduct = async (productId: string, productName: string) => {
-    Alert.alert(
-      'Delete Product',
-      `Are you sure you want to delete "${productName}"?\n\nThis action cannot be undone.`,
+      Alert.alert(
+      'حذف المنتج',
+      `هل أنت متأكد من حذف "${productName}"؟\n\nلا يمكن التراجع عن هذا الإجراء.`,
       [
         {
-          text: 'Cancel',
+          text: 'إلغاء',
           style: 'cancel',
         },
         {
-          text: 'Delete',
+          text: 'حذف',
           style: 'destructive',
           onPress: async () => {
             try {
@@ -172,7 +236,7 @@ export default function ProductsScreen() {
               const userId = await getCurrentUserId();
               
               if (!userId) {
-                Alert.alert('Error', 'Unable to authenticate');
+                Alert.alert('خطأ', 'تعذر التحقق من الهوية');
                 setDeletingId(null);
                 return;
               }
@@ -201,10 +265,10 @@ export default function ProductsScreen() {
 
               // Refresh the list
               await initializeAndFetch();
-              Alert.alert('Success', 'Product deleted successfully');
+              Alert.alert('نجح', 'تم حذف المنتج بنجاح');
             } catch (error: any) {
               console.error('Error deleting product:', error);
-              Alert.alert('Error', error.message || 'Failed to delete product');
+              Alert.alert('خطأ', error.message || 'فشل حذف المنتج');
             } finally {
               setDeletingId(null);
             }
@@ -240,7 +304,7 @@ export default function ProductsScreen() {
     return (
       <View style={styles.loadingContainer}>
         <ActivityIndicator size="large" color="#3b82f6" />
-        <Text style={styles.loadingText}>Loading products...</Text>
+        <Text style={styles.loadingText}>جاري تحميل المنتجات...</Text>
       </View>
     );
   }
@@ -249,16 +313,16 @@ export default function ProductsScreen() {
     return (
       <View style={styles.errorContainer}>
         <Package size={64} color="#9ca3af" />
-        <Text style={styles.errorTitle}>Unable to Load</Text>
+        <Text style={styles.errorTitle}>تعذر التحميل</Text>
         <Text style={styles.errorText}>{error}</Text>
         <Text style={styles.errorHint}>
-          Make sure Supabase is configured correctly in your .env file
+          تأكد من تكوين Supabase بشكل صحيح في ملف .env
         </Text>
         <TouchableOpacity
           onPress={initializeAndFetch}
           style={styles.retryButton}
         >
-          <Text style={styles.retryButtonText}>Retry</Text>
+          <Text style={styles.retryButtonText}>إعادة المحاولة</Text>
         </TouchableOpacity>
       </View>
     );
@@ -277,13 +341,13 @@ export default function ProductsScreen() {
           </TouchableOpacity>
           <View style={styles.headerContent}>
             <Text style={styles.headerTitle}>
-              {params.filter === 'increased' ? 'Price Increased' :
-               params.filter === 'decreased' ? 'Price Decreased' :
-               params.filter === 'stable' ? 'Price Stable' :
-               'Products'}
+              {params.filter === 'increased' ? 'الأسعار زادت' :
+               params.filter === 'decreased' ? 'الأسعار نقصت' :
+               params.filter === 'stable' ? 'الأسعار ثابتة' :
+               'المنتجات'}
             </Text>
             <Text style={styles.headerSubtitle}>
-              {filteredProducts.length} of {products.length} products
+              {filteredProducts.length} من {products.length} منتج
             </Text>
           </View>
           <View style={styles.statsBadge}>
@@ -297,7 +361,7 @@ export default function ProductsScreen() {
           <Search size={20} color="#6b7280" style={styles.searchIcon} />
           <TextInput
             style={styles.searchInput}
-            placeholder="Search products..."
+            placeholder="البحث في المنتجات..."
             placeholderTextColor="#9ca3af"
             value={searchQuery}
             onChangeText={setSearchQuery}
@@ -314,21 +378,73 @@ export default function ProductsScreen() {
           )}
         </View>
 
+        {/* Language Filter Buttons */}
+        <View style={styles.languageFilterContainer}>
+          <TouchableOpacity
+            onPress={() => setLanguageFilter('all')}
+            style={[
+              styles.languageFilterButton,
+              languageFilter === 'all' && styles.languageFilterButtonActive,
+            ]}
+          >
+            <Text
+              style={[
+                styles.languageFilterText,
+                languageFilter === 'all' && styles.languageFilterTextActive,
+              ]}
+            >
+              الكل
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => setLanguageFilter('arabic')}
+            style={[
+              styles.languageFilterButton,
+              languageFilter === 'arabic' && styles.languageFilterButtonActive,
+            ]}
+          >
+            <Text
+              style={[
+                styles.languageFilterText,
+                languageFilter === 'arabic' && styles.languageFilterTextActive,
+              ]}
+            >
+              عربية
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            onPress={() => setLanguageFilter('foreign')}
+            style={[
+              styles.languageFilterButton,
+              languageFilter === 'foreign' && styles.languageFilterButtonActive,
+            ]}
+          >
+            <Text
+              style={[
+                styles.languageFilterText,
+                languageFilter === 'foreign' && styles.languageFilterTextActive,
+              ]}
+            >
+              أجنبية
+            </Text>
+          </TouchableOpacity>
+        </View>
+
         {/* Statistics Cards */}
         {filteredProducts.length > 0 && (
           <>
             <View style={styles.statsRow}>
               <View style={styles.statCard}>
-                <Text style={styles.statLabel}>Products</Text>
+                <Text style={styles.statLabel}>المنتجات</Text>
                 <Text style={styles.statValue}>{filteredProducts.length}</Text>
               </View>
               <View style={styles.statCard}>
-                <Text style={styles.statLabel}>Total Items</Text>
+                <Text style={styles.statLabel}>إجمالي القطع</Text>
                 <Text style={styles.statValue}>{stats.totalItems}</Text>
               </View>
               <View style={styles.statCard}>
-                <Text style={styles.statLabel}>Value</Text>
-                <Text style={styles.statValue}>{stats.totalValue.toFixed(0)} DA</Text>
+                <Text style={styles.statLabel}>القيمة</Text>
+                <Text style={styles.statValue}>{stats.totalValue.toFixed(0)} دج</Text>
               </View>
             </View>
 
@@ -336,13 +452,13 @@ export default function ProductsScreen() {
             <View style={styles.averageMarginCard}>
               <View style={styles.averageMarginHeader}>
                 <Percent size={20} color="#3b82f6" />
-                <Text style={styles.averageMarginTitle}>Average Profit Margin</Text>
+                <Text style={styles.averageMarginTitle}>متوسط هامش الربح</Text>
               </View>
               <Text style={styles.averageMarginValue}>
                 {stats.averageMargin.toFixed(1)}%
               </Text>
               <Text style={styles.averageMarginSubtext}>
-                Average across {filteredProducts.length} product{filteredProducts.length !== 1 ? 's' : ''}
+                متوسط لـ {filteredProducts.length} منتج
               </Text>
             </View>
           </>
@@ -360,26 +476,32 @@ export default function ProductsScreen() {
         style={styles.scrollView}
         contentContainerStyle={styles.scrollContent}
         refreshControl={
-          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} />
+          <RefreshControl 
+            refreshing={refreshing} 
+            onRefresh={onRefresh}
+            tintColor="#3b82f6"
+            colors={['#3b82f6']}
+          />
         }
         showsVerticalScrollIndicator={false}
+        bounces={true}
       >
         {filteredProducts.length === 0 ? (
           <View style={styles.emptyContainer}>
             <Package size={80} color="#d1d5db" />
             <Text style={styles.emptyTitle}>
               {params.filter
-                ? `No products with ${params.filter === 'increased' ? 'increased' : params.filter === 'decreased' ? 'decreased' : 'stable'} prices`
+                ? `لا توجد منتجات بأسعار ${params.filter === 'increased' ? 'زادت' : params.filter === 'decreased' ? 'نقصت' : 'ثابتة'}`
                 : searchQuery
-                ? 'No products found'
-                : 'No products yet'}
+                ? 'لم يتم العثور على منتجات'
+                : 'لا توجد منتجات بعد'}
             </Text>
             <Text style={styles.emptyText}>
               {params.filter
-                ? `There are no products with ${params.filter === 'increased' ? 'increased' : params.filter === 'decreased' ? 'decreased' : 'stable'} prices at the moment.`
+                ? `لا توجد منتجات بأسعار ${params.filter === 'increased' ? 'زادت' : params.filter === 'decreased' ? 'نقصت' : 'ثابتة'} في الوقت الحالي.`
                 : searchQuery
-                ? `No products match "${searchQuery}"`
-                : 'Start by scanning an invoice or\nadding items manually'}
+                ? `لا توجد منتجات تطابق "${searchQuery}"`
+                : 'ابدأ بمسح فاتورة أو\nإضافة العناصر يدوياً'}
             </Text>
             {(searchQuery || params.filter) && (
               <TouchableOpacity
@@ -392,7 +514,7 @@ export default function ProductsScreen() {
                 style={styles.clearSearchButton}
               >
                 <Text style={styles.clearSearchButtonText}>
-                  {params.filter ? 'Show All Products' : 'Clear Search'}
+                  {params.filter ? 'عرض جميع المنتجات' : 'مسح البحث'}
                 </Text>
               </TouchableOpacity>
             )}
@@ -469,28 +591,28 @@ export default function ProductsScreen() {
 
                 <View style={styles.productDetails}>
                   <View style={styles.detailRow}>
-                    <Text style={styles.detailLabel}>Quantity</Text>
+                    <Text style={styles.detailLabel}>الكمية</Text>
                     <Text style={styles.detailValue}>
-                      {product.quantity} units
+                      {product.quantity} قطعة
                     </Text>
                   </View>
 
                   <View style={styles.detailRow}>
-                    <Text style={styles.detailLabel}>Cost Price</Text>
+                    <Text style={styles.detailLabel}>سعر التكلفة</Text>
                     <Text style={styles.detailValue}>
-                      {product.cost_price.toFixed(2)} DA
+                      {product.cost_price.toFixed(2)} دج
                     </Text>
                   </View>
 
                   <View style={styles.detailRow}>
-                    <Text style={styles.detailLabel}>Selling Price</Text>
+                    <Text style={styles.detailLabel}>سعر البيع</Text>
                     <Text style={styles.detailValue}>
-                      {product.selling_price.toFixed(2)} DA
+                      {product.selling_price.toFixed(2)} دج
                     </Text>
                   </View>
 
                   <View style={styles.detailRow}>
-                    <Text style={styles.detailLabel}>Margin</Text>
+                    <Text style={styles.detailLabel}>الهامش</Text>
                     <View style={styles.marginContainer}>
                       <Text style={styles.marginValue}>
                         {product.margin_percent.toFixed(1)}%
@@ -653,6 +775,7 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     padding: 16,
+    flexGrow: 1,
   },
   emptyContainer: {
     alignItems: 'center',
@@ -845,6 +968,39 @@ const styles = StyleSheet.create({
     fontSize: 12,
     color: '#3b82f6',
     fontWeight: '500',
+  },
+  languageFilterContainer: {
+    flexDirection: 'row',
+    gap: 10,
+    marginBottom: 16,
+    marginTop: 12,
+  },
+  languageFilterButton: {
+    flex: 1,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderRadius: 16,
+    backgroundColor: '#f3f4f6',
+    borderWidth: 2,
+    borderColor: '#e5e7eb',
+    alignItems: 'center',
+  },
+  languageFilterButtonActive: {
+    backgroundColor: '#3b82f6',
+    borderColor: '#3b82f6',
+    shadowColor: '#3b82f6',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.3,
+    shadowRadius: 8,
+    elevation: 4,
+  },
+  languageFilterText: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: '#6b7280',
+  },
+  languageFilterTextActive: {
+    color: '#ffffff',
   },
 });
 

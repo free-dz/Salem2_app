@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -8,7 +8,7 @@ import {
   StyleSheet,
   RefreshControl,
 } from 'react-native';
-import { router, useLocalSearchParams } from 'expo-router';
+import { router, useLocalSearchParams, useFocusEffect } from 'expo-router';
 import { ArrowLeft, FileText, Calendar, DollarSign, Building2, Package } from 'lucide-react-native';
 import { supabase } from '../lib/supabase';
 import { getCurrentUserId, signInAnonymously } from '../lib/auth';
@@ -23,18 +23,34 @@ interface Invoice {
 }
 
 export default function InvoicesScreen() {
+  const params = useLocalSearchParams<{ productName?: string }>();
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    loadInvoices();
-  }, []);
+  // Refresh data when screen comes into focus (but not on initial mount)
+  useFocusEffect(
+    useCallback(() => {
+      // Only refresh if we already have data (to avoid double loading on initial mount)
+      if (invoices.length > 0 || !loading) {
+        refreshInvoices(false); // false = don't show loading indicator
+      }
+    }, [invoices.length, loading, params.productName])
+  );
 
-  const loadInvoices = async () => {
+  useEffect(() => {
+    // Refresh when productName parameter changes
+    if (params.productName) {
+      refreshInvoices(true);
+    }
+  }, [params.productName]);
+
+  const refreshInvoices = async (showLoading: boolean = true) => {
     try {
-      setLoading(true);
+      if (showLoading) {
+        setLoading(true);
+      }
       setError(null);
 
       let userId = await getCurrentUserId();
@@ -43,16 +59,46 @@ export default function InvoicesScreen() {
       }
 
       if (!userId) {
-        setError('Unable to authenticate');
+        setError('تعذر التحقق من الهوية');
         setLoading(false);
         return;
       }
 
-      // Fetch all invoices for this user
-      const { data: invoicesData, error: invoicesError } = await supabase
+      // Fetch invoices - filter by product name if provided
+      let invoicesQuery = supabase
         .from('invoices')
         .select('id, invoice_date, vendor_name, total_amount, created_at')
-        .eq('user_id', userId)
+        .eq('user_id', userId);
+
+      // If productName filter is provided, only get invoices that contain this product
+      if (params.productName) {
+        const productName = decodeURIComponent(params.productName);
+        // Get invoice IDs that contain this product
+        const { data: invoiceItems, error: itemsError } = await supabase
+          .from('invoice_items')
+          .select('invoice_id, invoices!inner(user_id)')
+          .eq('invoices.user_id', userId)
+          .ilike('product_name_snapshot', `%${productName.trim()}%`);
+
+        if (itemsError) {
+          console.error('Error fetching invoice items:', itemsError);
+        }
+
+        if (invoiceItems && invoiceItems.length > 0) {
+          const invoiceIds = [...new Set(invoiceItems.map(item => item.invoice_id))];
+          invoicesQuery = invoicesQuery.in('id', invoiceIds);
+        } else {
+          // No invoices found with this product, set empty array
+          setInvoices([]);
+          if (showLoading) {
+            setLoading(false);
+          }
+          setRefreshing(false);
+          return;
+        }
+      }
+
+      const { data: invoicesData, error: invoicesError } = await invoicesQuery
         .order('invoice_date', { ascending: false, nullsFirst: false })
         .order('created_at', { ascending: false });
 
@@ -78,20 +124,34 @@ export default function InvoicesScreen() {
       setInvoices(invoicesWithCounts);
     } catch (err: any) {
       console.error('Error loading invoices:', err);
-      setError(err.message || 'Failed to load invoices');
+      setError(err.message || 'فشل تحميل الفواتير');
     } finally {
-      setLoading(false);
+      if (showLoading) {
+        setLoading(false);
+      }
       setRefreshing(false);
     }
   };
 
-  const onRefresh = () => {
-    setRefreshing(true);
+  const loadInvoices = async () => {
+    await refreshInvoices(true);
+  };
+
+  useEffect(() => {
     loadInvoices();
+  }, []);
+
+  const onRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await refreshInvoices(false); // Don't show main loading, only refresh indicator
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   const formatDate = (dateString: string | null) => {
-    if (!dateString) return 'Unknown';
+    if (!dateString) return 'غير معروف';
     try {
       const date = new Date(dateString);
       return date.toLocaleDateString('ar-DZ', {
@@ -112,7 +172,7 @@ export default function InvoicesScreen() {
     return (
       <View style={styles.loadingContainer}>
         <ActivityIndicator size="large" color="#3b82f6" />
-        <Text style={styles.loadingText}>Loading invoices...</Text>
+        <Text style={styles.loadingText}>جاري تحميل الفواتير...</Text>
       </View>
     );
   }
@@ -121,13 +181,13 @@ export default function InvoicesScreen() {
     return (
       <View style={styles.errorContainer}>
         <FileText size={64} color="#9ca3af" />
-        <Text style={styles.errorTitle}>Unable to Load</Text>
+        <Text style={styles.errorTitle}>تعذر التحميل</Text>
         <Text style={styles.errorText}>{error}</Text>
         <TouchableOpacity
           onPress={loadInvoices}
           style={styles.retryButton}
         >
-          <Text style={styles.retryButtonText}>Retry</Text>
+          <Text style={styles.retryButtonText}>إعادة المحاولة</Text>
         </TouchableOpacity>
       </View>
     );
@@ -144,9 +204,12 @@ export default function InvoicesScreen() {
           <ArrowLeft size={24} color="#111827" />
         </TouchableOpacity>
         <View style={styles.headerContent}>
-          <Text style={styles.headerTitle}>Invoices</Text>
+          <Text style={styles.headerTitle}>
+            {params.productName ? `فواتير: ${decodeURIComponent(params.productName)}` : 'الفواتير'}
+          </Text>
           <Text style={styles.headerSubtitle}>
-            {invoices.length} invoice{invoices.length !== 1 ? 's' : ''}
+            {invoices.length} فاتورة{invoices.length !== 1 ? 'ات' : ''}
+            {params.productName && ` تحتوي على "${decodeURIComponent(params.productName)}"`}
           </Text>
         </View>
       </View>
@@ -155,15 +218,17 @@ export default function InvoicesScreen() {
       {invoices.length === 0 ? (
         <View style={styles.emptyContainer}>
           <FileText size={64} color="#d1d5db" />
-          <Text style={styles.emptyTitle}>No Invoices</Text>
+          <Text style={styles.emptyTitle}>لا توجد فواتير</Text>
           <Text style={styles.emptyText}>
-            You haven't scanned any invoices yet
+            {params.productName 
+              ? `لا توجد فواتير تحتوي على "${decodeURIComponent(params.productName)}"`
+              : 'لم تقم بمسح أي فواتير بعد'}
           </Text>
           <TouchableOpacity
             onPress={() => router.push('/scan')}
             style={styles.scanButton}
           >
-            <Text style={styles.scanButtonText}>Scan First Invoice</Text>
+            <Text style={styles.scanButtonText}>مسح أول فاتورة</Text>
           </TouchableOpacity>
         </View>
       ) : (
@@ -171,8 +236,15 @@ export default function InvoicesScreen() {
           style={styles.scrollView}
           contentContainerStyle={styles.scrollContent}
           refreshControl={
-            <RefreshControl refreshing={refreshing} onRefresh={onRefresh} />
+            <RefreshControl 
+              refreshing={refreshing} 
+              onRefresh={onRefresh}
+              tintColor="#3b82f6"
+              colors={['#3b82f6']}
+            />
           }
+          showsVerticalScrollIndicator={false}
+          bounces={true}
         >
           {invoices.map((invoice) => (
             <TouchableOpacity
@@ -187,7 +259,7 @@ export default function InvoicesScreen() {
                 </View>
                 <View style={styles.cardHeaderContent}>
                   <Text style={styles.invoiceTitle}>
-                    {invoice.vendor_name || 'Unknown Vendor'}
+                    {invoice.vendor_name || 'بائع غير معروف'}
                   </Text>
                   <View style={styles.dateRow}>
                     <Calendar size={14} color="#6b7280" />
@@ -201,18 +273,26 @@ export default function InvoicesScreen() {
               <View style={styles.cardDetails}>
                 <View style={styles.detailRow}>
                   <View style={styles.detailItem}>
-                    <DollarSign size={18} color="#059669" />
-                    <Text style={styles.detailLabel}>Total</Text>
-                    <Text style={styles.detailValue}>
-                      {invoice.total_amount?.toFixed(2) || '0.00'} DA
-                    </Text>
+                    <View style={styles.detailIconWrapper}>
+                      <DollarSign size={18} color="#059669" />
+                    </View>
+                    <View style={styles.detailContent}>
+                      <Text style={styles.detailLabel}>الإجمالي</Text>
+                      <Text style={styles.detailValue} numberOfLines={1}>
+                        {invoice.total_amount?.toFixed(2) || '0.00'} دج
+                      </Text>
+                    </View>
                   </View>
                   <View style={styles.detailItem}>
-                    <Package size={18} color="#3b82f6" />
-                    <Text style={styles.detailLabel}>Items</Text>
-                    <Text style={styles.detailValue}>
-                      {invoice.items_count || 0}
-                    </Text>
+                    <View style={styles.detailIconWrapper}>
+                      <Package size={18} color="#3b82f6" />
+                    </View>
+                    <View style={styles.detailContent}>
+                      <Text style={styles.detailLabel}>العناصر</Text>
+                      <Text style={styles.detailValue}>
+                        {invoice.items_count || 0}
+                      </Text>
+                    </View>
                   </View>
                 </View>
               </View>
@@ -336,6 +416,7 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     padding: 16,
+    flexGrow: 1,
   },
   invoiceCard: {
     backgroundColor: '#ffffff',
@@ -372,6 +453,7 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#111827',
     marginBottom: 8,
+    flexShrink: 1,
   },
   dateRow: {
     flexDirection: 'row',
@@ -382,6 +464,8 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: '#6b7280',
     fontWeight: '500',
+    flexShrink: 1,
+    flexWrap: 'wrap',
   },
   cardDetails: {
     paddingTop: 16,
@@ -391,7 +475,7 @@ const styles = StyleSheet.create({
   detailRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
-    gap: 16,
+    gap: 12,
   },
   detailItem: {
     flex: 1,
@@ -399,18 +483,27 @@ const styles = StyleSheet.create({
     padding: 12,
     borderRadius: 12,
     alignItems: 'center',
+    minWidth: 0, // Allow flex shrinking
+  },
+  detailIconWrapper: {
+    marginBottom: 6,
+  },
+  detailContent: {
+    alignItems: 'center',
+    width: '100%',
   },
   detailLabel: {
-    fontSize: 12,
+    fontSize: 11,
     color: '#6b7280',
     fontWeight: '500',
-    marginTop: 8,
     marginBottom: 4,
+    textAlign: 'center',
   },
   detailValue: {
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: '700',
     color: '#111827',
+    textAlign: 'center',
   },
   bottomSpacer: {
     height: 20,

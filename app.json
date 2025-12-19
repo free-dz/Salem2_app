@@ -20,7 +20,13 @@
       "adaptiveIcon": {
         "backgroundColor": "#ffffff"
       },
-      "package": "com.salem2.app"
+      "package": "com.salem2.app",
+      "versionCode": 1,
+      "permissions": [
+        "CAMERA",
+        "READ_EXTERNAL_STORAGE",
+        "WRITE_EXTERNAL_STORAGE"
+      ]
     },
     "web": {
       "bundler": "metro"
@@ -47,7 +53,7 @@
         "origin": false
       },
       "eas": {
-        "projectId": ""
+        "projectId": "3eb0fbc7-fc3a-4ac2-9c81-63ce903cfd86"
       }
     }
   }

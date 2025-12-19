@@ -6,9 +6,12 @@ import {
   ActivityIndicator,
   TouchableOpacity,
   StyleSheet,
+  Alert,
+  Modal,
+  TextInput,
 } from 'react-native';
 import { router, useLocalSearchParams } from 'expo-router';
-import { ArrowLeft, FileText, Calendar, DollarSign, Building2, Package, Hash } from 'lucide-react-native';
+import { ArrowLeft, FileText, Calendar, DollarSign, Building2, Package, Hash, Clock, Trash2, Pencil } from 'lucide-react-native';
 import { supabase } from '../lib/supabase';
 import { getCurrentUserId } from '../lib/auth';
 
@@ -34,6 +37,11 @@ export default function InvoiceDetailsScreen() {
   const [invoice, setInvoice] = useState<Invoice | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [editingVendor, setEditingVendor] = useState(false);
+  const [vendorName, setVendorName] = useState('');
+  const [savingVendor, setSavingVendor] = useState(false);
 
   useEffect(() => {
     if (params.invoiceId) {
@@ -65,10 +73,10 @@ export default function InvoiceDetailsScreen() {
         throw invoiceError;
       }
 
-      // Fetch invoice items
+      // Fetch invoice items with product_id
       const { data: itemsData, error: itemsError } = await supabase
         .from('invoice_items')
-        .select('id, product_name_snapshot, quantity, unit_price, line_total')
+        .select('id, product_id, product_name_snapshot, quantity, unit_price, line_total')
         .eq('invoice_id', params.invoiceId)
         .order('created_at', { ascending: true });
 
@@ -80,11 +88,47 @@ export default function InvoiceDetailsScreen() {
         ...invoiceData,
         items: itemsData || [],
       });
+      setVendorName(invoiceData.vendor_name || '');
     } catch (err: any) {
       console.error('Error loading invoice details:', err);
       setError(err.message || 'Failed to load invoice details');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleSaveVendor = async () => {
+    if (!invoice) return;
+
+    try {
+      setSavingVendor(true);
+      const userId = await getCurrentUserId();
+      if (!userId) {
+        Alert.alert('خطأ', 'تعذر التحقق من الهوية');
+        return;
+      }
+
+      const { error: updateError } = await supabase
+        .from('invoices')
+        .update({ vendor_name: vendorName.trim() || null })
+        .eq('id', invoice.id)
+        .eq('user_id', userId);
+
+      if (updateError) {
+        throw updateError;
+      }
+
+      setInvoice({
+        ...invoice,
+        vendor_name: vendorName.trim() || null,
+      });
+      setEditingVendor(false);
+      Alert.alert('نجح', 'تم تحديث اسم البائع بنجاح');
+    } catch (err: any) {
+      console.error('Error updating vendor:', err);
+      Alert.alert('خطأ', err.message || 'فشل تحديث اسم البائع');
+    } finally {
+      setSavingVendor(false);
     }
   };
 
@@ -102,11 +146,100 @@ export default function InvoiceDetailsScreen() {
     }
   };
 
+  const handleDeleteInvoice = async (deleteProducts: boolean) => {
+    if (!invoice) return;
+
+    try {
+      setDeleting(true);
+      const userId = await getCurrentUserId();
+      if (!userId) {
+        Alert.alert('خطأ', 'تعذر التحقق من الهوية');
+        return;
+      }
+
+      if (deleteProducts) {
+        // Get all product_ids from invoice_items for this invoice
+        const { data: invoiceItems, error: itemsError } = await supabase
+          .from('invoice_items')
+          .select('product_id')
+          .eq('invoice_id', invoice.id)
+          .not('product_id', 'is', null);
+
+        if (itemsError) {
+          console.error('Error fetching invoice items:', itemsError);
+        } else if (invoiceItems && invoiceItems.length > 0) {
+          // Get unique product IDs
+          const productIds = [...new Set(invoiceItems.map(item => item.product_id).filter(Boolean))];
+
+          // For each product, check if it's only in this invoice
+          for (const productId of productIds) {
+            // Check if this product has invoice_items in other invoices
+            const { data: otherItems, error: checkError } = await supabase
+              .from('invoice_items')
+              .select('invoice_id')
+              .eq('product_id', productId)
+              .neq('invoice_id', invoice.id)
+              .limit(1);
+
+            if (checkError) {
+              console.error('Error checking product:', checkError);
+              continue;
+            }
+
+            // If product is only in this invoice, delete it
+            if (!otherItems || otherItems.length === 0) {
+              // First, unlink invoice_items (set product_id to null)
+              await supabase
+                .from('invoice_items')
+                .update({ product_id: null })
+                .eq('product_id', productId);
+
+              // Then delete the product
+              const { error: deleteProductError } = await supabase
+                .from('products')
+                .delete()
+                .eq('id', productId)
+                .eq('user_id', userId);
+
+              if (deleteProductError) {
+                console.error('Error deleting product:', deleteProductError);
+              }
+            }
+          }
+        }
+      }
+
+      // Delete the invoice (CASCADE will delete invoice_items)
+      const { error: deleteError } = await supabase
+        .from('invoices')
+        .delete()
+        .eq('id', invoice.id)
+        .eq('user_id', userId);
+
+      if (deleteError) {
+        throw deleteError;
+      }
+
+      Alert.alert('نجح', 'تم حذف الفاتورة بنجاح', [
+        {
+          text: 'موافق',
+          onPress: () => router.back(),
+        },
+      ]);
+    } catch (err: any) {
+      console.error('Error deleting invoice:', err);
+      Alert.alert('خطأ', err.message || 'فشل حذف الفاتورة');
+    } finally {
+      setDeleting(false);
+      setShowDeleteModal(false);
+    }
+  };
+
   if (loading) {
     return (
       <View style={styles.loadingContainer}>
         <ActivityIndicator size="large" color="#3b82f6" />
-        <Text style={styles.loadingText}>Loading invoice details...</Text>
+        <Text style={styles.loadingText}>جاري تحميل تفاصيل الفاتورة...</Text>
       </View>
     );
   }
@@ -115,13 +248,13 @@ export default function InvoiceDetailsScreen() {
     return (
       <View style={styles.errorContainer}>
         <FileText size={64} color="#9ca3af" />
-        <Text style={styles.errorTitle}>Unable to Load</Text>
-        <Text style={styles.errorText}>{error || 'Invoice not found'}</Text>
+        <Text style={styles.errorTitle}>تعذر التحميل</Text>
+        <Text style={styles.errorText}>{error || 'الفاتورة غير موجودة'}</Text>
         <TouchableOpacity
           onPress={() => router.back()}
           style={styles.backButton}
         >
-          <Text style={styles.backButtonText}>Go Back</Text>
+          <Text style={styles.backButtonText}>رجوع</Text>
         </TouchableOpacity>
       </View>
     );
@@ -138,11 +271,18 @@ export default function InvoiceDetailsScreen() {
           <ArrowLeft size={24} color="#111827" />
         </TouchableOpacity>
         <View style={styles.headerContent}>
-          <Text style={styles.headerTitle}>Invoice Details</Text>
+          <Text style={styles.headerTitle}>تفاصيل الفاتورة</Text>
           <Text style={styles.headerSubtitle}>
-            {invoice.items.length} item{invoice.items.length !== 1 ? 's' : ''}
+            {invoice.items.length} عنصر{invoice.items.length !== 1 ? 'ات' : ''}
           </Text>
         </View>
+        <TouchableOpacity
+          onPress={() => setShowDeleteModal(true)}
+          style={styles.deleteButton}
+          disabled={deleting}
+        >
+          <Trash2 size={24} color="#dc2626" />
+        </TouchableOpacity>
       </View>
 
       <ScrollView
@@ -155,19 +295,73 @@ export default function InvoiceDetailsScreen() {
           <View style={styles.infoRow}>
             <Building2 size={20} color="#3b82f6" />
             <View style={styles.infoContent}>
-              <Text style={styles.infoLabel}>Vendor</Text>
-              <Text style={styles.infoValue}>
-                {invoice.vendor_name || 'Unknown Vendor'}
-              </Text>
+              <Text style={styles.infoLabel}>البائع</Text>
+              {editingVendor ? (
+                <View style={styles.editVendorContainer}>
+                  <TextInput
+                    style={styles.vendorInput}
+                    value={vendorName}
+                    onChangeText={setVendorName}
+                    placeholder="أدخل اسم البائع"
+                    placeholderTextColor="#9ca3af"
+                    autoFocus={true}
+                  />
+                  <View style={styles.vendorActions}>
+                    <TouchableOpacity
+                      onPress={() => {
+                        setVendorName(invoice.vendor_name || '');
+                        setEditingVendor(false);
+                      }}
+                      style={styles.cancelVendorButton}
+                      disabled={savingVendor}
+                    >
+                      <Text style={styles.cancelVendorText}>إلغاء</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      onPress={handleSaveVendor}
+                      style={styles.saveVendorButton}
+                      disabled={savingVendor}
+                    >
+                      {savingVendor ? (
+                        <ActivityIndicator size="small" color="#ffffff" />
+                      ) : (
+                        <Text style={styles.saveVendorText}>حفظ</Text>
+                      )}
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ) : (
+                <View style={styles.vendorDisplayContainer}>
+                  <Text style={styles.infoValue}>
+                    {invoice.vendor_name || 'بائع غير معروف'}
+                  </Text>
+                  <TouchableOpacity
+                    onPress={() => setEditingVendor(true)}
+                    style={styles.editVendorButton}
+                  >
+                    <Pencil size={16} color="#3b82f6" />
+                  </TouchableOpacity>
+                </View>
+              )}
             </View>
           </View>
 
           <View style={styles.infoRow}>
             <Calendar size={20} color="#3b82f6" />
             <View style={styles.infoContent}>
-              <Text style={styles.infoLabel}>Date</Text>
+              <Text style={styles.infoLabel}>تاريخ الفاتورة</Text>
               <Text style={styles.infoValue}>
-                {formatDate(invoice.invoice_date || invoice.created_at)}
+                {formatDate(invoice.invoice_date)}
+              </Text>
+            </View>
+          </View>
+
+          <View style={styles.infoRow}>
+            <Clock size={20} color="#6b7280" />
+            <View style={styles.infoContent}>
+              <Text style={styles.infoLabel}>تاريخ الإضافة</Text>
+              <Text style={styles.infoValue}>
+                {formatDate(invoice.created_at)}
               </Text>
             </View>
           </View>
@@ -175,7 +369,7 @@ export default function InvoiceDetailsScreen() {
           <View style={styles.infoRow}>
             <Hash size={20} color="#3b82f6" />
             <View style={styles.infoContent}>
-              <Text style={styles.infoLabel}>Invoice ID</Text>
+              <Text style={styles.infoLabel}>رقم الفاتورة</Text>
               <Text style={styles.infoValue} numberOfLines={1}>
                 {invoice.id.substring(0, 8)}...
               </Text>
@@ -185,7 +379,7 @@ export default function InvoiceDetailsScreen() {
 
         {/* Items List */}
         <View style={styles.itemsSection}>
-          <Text style={styles.sectionTitle}>Items ({invoice.items.length})</Text>
+          <Text style={styles.sectionTitle}>العناصر ({invoice.items.length})</Text>
           {invoice.items.map((item, index) => (
             <View key={item.id} style={styles.itemCard}>
               <View style={styles.itemHeader}>
@@ -200,24 +394,40 @@ export default function InvoiceDetailsScreen() {
               </View>
 
               <View style={styles.itemDetails}>
-                <View style={styles.itemDetail}>
-                  <Package size={16} color="#6b7280" />
-                  <Text style={styles.itemDetailLabel}>Qty:</Text>
-                  <Text style={styles.itemDetailValue}>{item.quantity}</Text>
-                </View>
-                <View style={styles.itemDetail}>
-                  <DollarSign size={16} color="#6b7280" />
-                  <Text style={styles.itemDetailLabel}>Unit Price:</Text>
-                  <Text style={styles.itemDetailValue}>
-                    {item.unit_price.toFixed(2)} DA
-                  </Text>
-                </View>
-                <View style={styles.itemDetail}>
-                  <DollarSign size={16} color="#059669" />
-                  <Text style={styles.itemDetailLabel}>Total:</Text>
-                  <Text style={[styles.itemDetailValue, styles.itemTotal]}>
-                    {item.line_total.toFixed(2)} DA
-                  </Text>
+                <View style={styles.detailRow}>
+                  <View style={styles.detailItem}>
+                    <View style={styles.detailIconContainer}>
+                      <Package size={16} color="#3b82f6" />
+                    </View>
+                    <View style={styles.detailTextContainer}>
+                      <Text style={styles.itemDetailLabel}>الكمية</Text>
+                      <Text style={styles.itemDetailValue}>{item.quantity}</Text>
+                    </View>
+                  </View>
+                  
+                  <View style={styles.detailItem}>
+                    <View style={styles.detailIconContainer}>
+                      <DollarSign size={16} color="#6b7280" />
+                    </View>
+                    <View style={styles.detailTextContainer}>
+                      <Text style={styles.itemDetailLabel}>سعر الوحدة</Text>
+                      <Text style={styles.itemDetailValue}>
+                        {item.unit_price.toFixed(2)} دج
+                      </Text>
+                    </View>
+                  </View>
+                  
+                  <View style={styles.detailItem}>
+                    <View style={styles.detailIconContainer}>
+                      <DollarSign size={16} color="#059669" />
+                    </View>
+                    <View style={styles.detailTextContainer}>
+                      <Text style={styles.itemDetailLabel}>الإجمالي</Text>
+                      <Text style={[styles.itemDetailValue, styles.itemTotal]}>
+                        {item.line_total.toFixed(2)} DA
+                      </Text>
+                    </View>
+                  </View>
                 </View>
               </View>
             </View>
@@ -227,15 +437,74 @@ export default function InvoiceDetailsScreen() {
         {/* Total Card */}
         <View style={styles.totalCard}>
           <View style={styles.totalRow}>
-            <Text style={styles.totalLabel}>Total Amount</Text>
+            <Text style={styles.totalLabel}>المبلغ الإجمالي</Text>
             <Text style={styles.totalValue}>
-              {invoice.total_amount?.toFixed(2) || '0.00'} DA
+              {invoice.total_amount?.toFixed(2) || '0.00'} دج
             </Text>
           </View>
         </View>
 
         <View style={styles.bottomSpacer} />
       </ScrollView>
+
+      {/* Delete Confirmation Modal */}
+      <Modal
+        visible={showDeleteModal}
+        transparent={true}
+        animationType="fade"
+        onRequestClose={() => setShowDeleteModal(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={styles.modalContent}>
+            <View style={styles.modalHeader}>
+              <Trash2 size={32} color="#dc2626" />
+              <Text style={styles.modalTitle}>حذف الفاتورة</Text>
+              <Text style={styles.modalSubtitle}>
+                اختر طريقة الحذف التي تريدها
+              </Text>
+            </View>
+
+            <TouchableOpacity
+              style={[styles.deleteOption, styles.deleteOptionOnly]}
+              onPress={() => handleDeleteInvoice(false)}
+              disabled={deleting}
+              activeOpacity={0.7}
+            >
+              <Text style={styles.deleteOptionTitle}>حذف الفاتورة فقط</Text>
+              <Text style={styles.deleteOptionDescription}>
+                حذف الفاتورة مع الحفاظ على جميع المنتجات في المخزون
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[styles.deleteOption, styles.deleteOptionWithProducts]}
+              onPress={() => handleDeleteInvoice(true)}
+              disabled={deleting}
+              activeOpacity={0.7}
+            >
+              <Text style={styles.deleteOptionTitle}>حذف الفاتورة والمنتجات</Text>
+              <Text style={styles.deleteOptionDescription}>
+                حذف الفاتورة وجميع المنتجات التي تم إضافتها فقط من هذه الفاتورة
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.modalCancelButton}
+              onPress={() => setShowDeleteModal(false)}
+              disabled={deleting}
+            >
+              <Text style={styles.modalCancelText}>إلغاء</Text>
+            </TouchableOpacity>
+
+            {deleting && (
+              <View style={styles.deletingIndicator}>
+                <ActivityIndicator size="small" color="#3b82f6" />
+                <Text style={styles.deletingText}>جاري الحذف...</Text>
+              </View>
+            )}
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -360,6 +629,11 @@ const styles = StyleSheet.create({
     marginBottom: 12,
     borderWidth: 1,
     borderColor: '#f3f4f6',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.05,
+    shadowRadius: 2,
+    elevation: 1,
   },
   itemHeader: {
     flexDirection: 'row',
@@ -389,28 +663,42 @@ const styles = StyleSheet.create({
     color: '#111827',
   },
   itemDetails: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    gap: 8,
     paddingTop: 12,
     borderTopWidth: 1,
     borderTopColor: '#f3f4f6',
   },
-  itemDetail: {
-    flex: 1,
+  detailRow: {
     flexDirection: 'row',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  detailItem: {
+    flex: 1,
+    backgroundColor: '#f9fafb',
+    borderRadius: 10,
+    padding: 12,
     alignItems: 'center',
-    gap: 4,
+    minWidth: 0, // Allow flex shrinking
+  },
+  detailIconContainer: {
+    marginBottom: 6,
+  },
+  detailTextContainer: {
+    alignItems: 'center',
+    width: '100%',
   },
   itemDetailLabel: {
-    fontSize: 12,
+    fontSize: 11,
     color: '#6b7280',
     fontWeight: '500',
+    marginBottom: 4,
+    textAlign: 'center',
   },
   itemDetailValue: {
     fontSize: 14,
     fontWeight: '700',
     color: '#111827',
+    textAlign: 'center',
   },
   itemTotal: {
     color: '#059669',
@@ -444,6 +732,158 @@ const styles = StyleSheet.create({
     color: '#3b82f6',
     fontSize: 16,
     fontWeight: '600',
+  },
+  deleteButton: {
+    padding: 8,
+    marginLeft: 12,
+  },
+  modalOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0, 0, 0, 0.5)',
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 20,
+  },
+  modalContent: {
+    backgroundColor: '#ffffff',
+    borderRadius: 20,
+    padding: 24,
+    width: '100%',
+    maxWidth: 400,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.3,
+    shadowRadius: 8,
+    elevation: 8,
+    alignItems: 'stretch',
+  },
+  modalHeader: {
+    alignItems: 'center',
+    marginBottom: 24,
+  },
+  modalTitle: {
+    fontSize: 24,
+    fontWeight: '800',
+    color: '#111827',
+    marginTop: 12,
+    marginBottom: 8,
+  },
+  modalSubtitle: {
+    fontSize: 14,
+    color: '#6b7280',
+    textAlign: 'center',
+  },
+  deleteOption: {
+    borderRadius: 12,
+    padding: 16,
+    marginBottom: 12,
+    borderWidth: 2,
+    minHeight: 80,
+  },
+  deleteOptionOnly: {
+    backgroundColor: '#fef2f2',
+    borderColor: '#dc2626',
+  },
+  deleteOptionWithProducts: {
+    backgroundColor: '#fff7ed',
+    borderColor: '#f59e0b',
+  },
+  deleteOptionContent: {
+    flex: 1,
+  },
+  deleteOptionTitle: {
+    fontSize: 17,
+    fontWeight: '700',
+    color: '#111827',
+    marginBottom: 8,
+  },
+  deleteOptionDescription: {
+    fontSize: 14,
+    color: '#4b5563',
+    lineHeight: 20,
+  },
+  modalCancelButton: {
+    marginTop: 8,
+    paddingVertical: 14,
+    borderRadius: 12,
+    backgroundColor: '#f3f4f6',
+    alignItems: 'center',
+  },
+  modalCancelText: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: '#374151',
+  },
+  deletingIndicator: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 16,
+    gap: 8,
+  },
+  deletingText: {
+    fontSize: 14,
+    color: '#6b7280',
+    fontWeight: '500',
+  },
+  vendorDisplayContainer: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  editVendorButton: {
+    padding: 6,
+    borderRadius: 8,
+    backgroundColor: '#eff6ff',
+  },
+  editVendorContainer: {
+    width: '100%',
+  },
+  vendorInput: {
+    backgroundColor: '#f9fafb',
+    borderWidth: 2,
+    borderColor: '#3b82f6',
+    borderRadius: 12,
+    padding: 12,
+    fontSize: 16,
+    color: '#111827',
+    marginBottom: 12,
+    fontWeight: '600',
+  },
+  vendorActions: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  cancelVendorButton: {
+    flex: 1,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderRadius: 12,
+    backgroundColor: '#f3f4f6',
+    alignItems: 'center',
+  },
+  cancelVendorText: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: '#374151',
+  },
+  saveVendorButton: {
+    flex: 1,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderRadius: 12,
+    backgroundColor: '#3b82f6',
+    alignItems: 'center',
+    shadowColor: '#3b82f6',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.3,
+    shadowRadius: 8,
+    elevation: 4,
+  },
+  saveVendorText: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: '#ffffff',
   },
 });
 

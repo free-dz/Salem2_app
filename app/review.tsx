@@ -13,7 +13,7 @@ import {
   Modal,
 } from 'react-native';
 import { useLocalSearchParams, router } from 'expo-router';
-import { Package, User, Save, Plus, Trash2, Percent, TrendingUp, TrendingDown, Minus, X } from 'lucide-react-native';
+import { Package, User, Save, Plus, Trash2, Percent, TrendingUp, TrendingDown, Minus, X, Building2 } from 'lucide-react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from '../lib/supabase';
 import { getCurrentUserId, signInAnonymously } from '../lib/auth';
@@ -246,57 +246,93 @@ export default function ReviewScreen() {
     return cartonPrice / packSize;
   };
 
-  const saveItems = async () => {
+  // Check for duplicate invoice based on date and items order
+  const checkDuplicateInvoice = async (
+    userId: string,
+    invoiceDate: string,
+    currentItems: ReviewItem[]
+  ): Promise<boolean> => {
     try {
-      setLoading(true);
+      // Normalize current items: create a signature based on item names and quantities in order
+      // We need to calculate the invoice quantity (before carton unpacking) for comparison
+      const normalizeItem = (item: ReviewItem) => {
+        const name = item.name.trim().toLowerCase();
+        let qty: number;
+        
+        // Calculate invoice quantity (same as what will be saved in invoice_items)
+        if (item.is_carton && item.pack_size.trim()) {
+          const packSize = parseFloat(item.pack_size);
+          const userQty = parseFloat(item.quantity.trim());
+          if (!isNaN(packSize) && !isNaN(userQty)) {
+            qty = userQty; // Cartons quantity (before unpacking)
+          } else {
+            qty = parseFloat(item.quantity.trim()) || 0;
+          }
+        } else {
+          qty = parseFloat(item.quantity.trim()) || 0;
+        }
+        
+        return `${name}:${qty}`;
+      };
+      
+      const currentSignature = currentItems
+        .map(normalizeItem)
+        .join('|');
 
-      // Validate items
-      for (let i = 0; i < items.length; i++) {
-        const item = items[i];
-        if (!item.name.trim()) {
-          Alert.alert('Validation Error', `Item ${i + 1}: Name is required`);
-          setLoading(false);
-          return;
+      // Find invoices with the same date
+      const { data: existingInvoices, error } = await supabase
+        .from('invoices')
+        .select('id')
+        .eq('user_id', userId)
+        .eq('invoice_date', invoiceDate);
+
+      if (error || !existingInvoices || existingInvoices.length === 0) {
+        return false; // No invoices with same date, not a duplicate
+      }
+
+      // Check each invoice with the same date
+      for (const invoice of existingInvoices) {
+        // Get items for this invoice, ordered by creation time
+        const { data: invoiceItems, error: itemsError } = await supabase
+          .from('invoice_items')
+          .select('product_name_snapshot, quantity')
+          .eq('invoice_id', invoice.id)
+          .order('created_at', { ascending: true });
+
+        if (itemsError || !invoiceItems || invoiceItems.length === 0) {
+          continue;
         }
-        if (!item.quantity.trim()) {
-          Alert.alert('Validation Error', `Item ${i + 1}: Quantity is required`);
-          setLoading(false);
-          return;
-        }
-        if (!item.unit_price.trim()) {
-          Alert.alert('Validation Error', `Item ${i + 1}: Unit price is required`);
-          setLoading(false);
-          return;
-        }
-        if (item.is_carton && !item.pack_size.trim()) {
-          Alert.alert('Validation Error', `Item ${i + 1}: Pack size is required for carton items`);
-          setLoading(false);
-          return;
+
+        // Normalize existing invoice items
+        const existingSignature = invoiceItems
+          .map((item) => `${item.product_name_snapshot.trim().toLowerCase()}:${item.quantity}`)
+          .join('|');
+
+        // Compare signatures
+        if (currentSignature === existingSignature) {
+          console.log('Duplicate invoice found:', invoice.id);
+          return true; // Found a duplicate
         }
       }
 
-      const marginPercent = parseFloat(defaultMargin) || 20;
+      return false; // No duplicate found
+    } catch (err) {
+      console.error('Error checking for duplicate invoice:', err);
+      return false; // On error, allow saving (fail open)
+    }
+  };
 
-      // Get user ID
-      let userId = await getCurrentUserId();
-      if (!userId) {
-        userId = await signInAnonymously();
-      }
-
-      if (!userId) {
-        Alert.alert('Error', 'Unable to authenticate. Please check your Supabase configuration.');
-        setLoading(false);
-        return;
-      }
-
+  // Proceed with saving after user confirms
+  const proceedWithSave = async (userId: string, finalInvoiceDate: string) => {
+    try {
       // Create invoice first
       const { data: invoiceData, error: invoiceError } = await supabase
         .from('invoices')
         .insert({
           user_id: userId,
-          vendor_name: vendorName || null, // Use extracted vendor name from AI
-          invoice_date: invoiceDate || new Date().toISOString().split('T')[0], // Use extracted date from AI or current date
-          total_amount: 0, // Will be calculated
+          vendor_name: vendorName || null,
+          invoice_date: finalInvoiceDate,
+          total_amount: 0,
         })
         .select()
         .single();
@@ -308,7 +344,18 @@ export default function ReviewScreen() {
         return;
       }
 
-      const invoiceId = invoiceData.id;
+      await processInvoiceItems(invoiceData.id, userId);
+    } catch (error: any) {
+      console.error('Error in proceedWithSave:', error);
+      Alert.alert('Error', error.message || 'Failed to save invoice');
+      setLoading(false);
+    }
+  };
+
+  // Process and save invoice items
+  const processInvoiceItems = async (invoiceId: string, userId: string) => {
+    try {
+      const marginPercent = parseFloat(defaultMargin) || 20;
       let invoiceTotal = 0;
       let successCount = 0;
 
@@ -458,8 +505,8 @@ export default function ReviewScreen() {
           invoice_id: invoiceId,
           quantity: invoiceItemQty,
           unit_price: invoiceItemPrice,
-          line_total: itemTotal, // Use 'line_total' instead of 'total_price'
-          product_name_snapshot: item.name.trim(), // Use 'product_name_snapshot' instead of 'name' or 'product_name'
+          line_total: itemTotal,
+          product_name_snapshot: item.name.trim(),
         };
 
         // Add product_id if available
@@ -511,6 +558,102 @@ export default function ReviewScreen() {
         }
       }
     } catch (error: any) {
+      console.error('Error processing invoice items:', error);
+      Alert.alert('Error', error.message || 'Failed to save items');
+      setLoading(false);
+    }
+  };
+
+  const saveItems = async () => {
+    try {
+      setLoading(true);
+
+      // Validate items
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (!item.name.trim()) {
+          Alert.alert('Validation Error', `Item ${i + 1}: Name is required`);
+          setLoading(false);
+          return;
+        }
+        if (!item.quantity.trim()) {
+          Alert.alert('Validation Error', `Item ${i + 1}: Quantity is required`);
+          setLoading(false);
+          return;
+        }
+        if (!item.unit_price.trim()) {
+          Alert.alert('Validation Error', `Item ${i + 1}: Unit price is required`);
+          setLoading(false);
+          return;
+        }
+        if (item.is_carton && !item.pack_size.trim()) {
+          Alert.alert('Validation Error', `Item ${i + 1}: Pack size is required for carton items`);
+          setLoading(false);
+          return;
+        }
+      }
+
+      const marginPercent = parseFloat(defaultMargin) || 20;
+
+      // Get user ID
+      let userId = await getCurrentUserId();
+      if (!userId) {
+        userId = await signInAnonymously();
+      }
+
+      if (!userId) {
+        Alert.alert('Error', 'Unable to authenticate. Please check your Supabase configuration.');
+        setLoading(false);
+        return;
+      }
+
+      // Prepare invoice date
+      const finalInvoiceDate = invoiceDate || new Date().toISOString().split('T')[0];
+
+      // Check for duplicate invoice before creating
+      const isDuplicate = await checkDuplicateInvoice(userId, finalInvoiceDate, items);
+      if (isDuplicate) {
+        Alert.alert(
+          'Duplicate Invoice Detected',
+          'This invoice appears to be a duplicate. It has the same date and items as an existing invoice. Please verify before saving.',
+          [
+            {
+              text: 'Cancel',
+              style: 'cancel',
+              onPress: () => setLoading(false),
+            },
+            {
+              text: 'Save Anyway',
+              style: 'destructive',
+              onPress: () => proceedWithSave(userId, finalInvoiceDate),
+            },
+          ]
+        );
+        return;
+      }
+
+      // Create invoice first
+      const { data: invoiceData, error: invoiceError } = await supabase
+        .from('invoices')
+        .insert({
+          user_id: userId,
+          vendor_name: vendorName || null, // Use extracted vendor name from AI
+          invoice_date: finalInvoiceDate, // Use extracted date from AI or current date
+          total_amount: 0, // Will be calculated
+        })
+        .select()
+        .single();
+
+      if (invoiceError) {
+        console.error('Error creating invoice:', invoiceError);
+        Alert.alert('Error', `Failed to create invoice: ${invoiceError.message}`);
+        setLoading(false);
+        return;
+      }
+
+      // Process invoice items
+      await processInvoiceItems(invoiceData.id, userId);
+    } catch (error: any) {
       console.error('Error saving items:', error);
       Alert.alert('Error', error.message || 'Failed to save items');
     } finally {
@@ -541,6 +684,23 @@ export default function ReviewScreen() {
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
       >
+        {/* Vendor Name Section */}
+        <View style={styles.vendorCard}>
+          <View style={styles.vendorHeader}>
+            <Building2 size={24} color="#3b82f6" />
+            <Text style={styles.vendorHeaderTitle}>اسم المورد</Text>
+          </View>
+          <View style={styles.vendorInputContainer}>
+            <TextInput
+              value={vendorName || ''}
+              onChangeText={(text) => setVendorName(text || null)}
+              style={styles.vendorInput}
+              placeholder="أدخل اسم المورد (اختياري)"
+              placeholderTextColor="#9ca3af"
+            />
+          </View>
+        </View>
+
         {/* Header Section */}
         <View style={styles.headerCard}>
           <View style={styles.headerRow}>
@@ -1135,6 +1295,44 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '600',
     color: '#374151',
+  },
+  vendorCard: {
+    backgroundColor: '#ffffff',
+    borderRadius: 20,
+    padding: 20,
+    marginBottom: 16,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.08,
+    shadowRadius: 12,
+    elevation: 4,
+    borderWidth: 0,
+  },
+  vendorHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginBottom: 12,
+  },
+  vendorHeaderTitle: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: '#0f172a',
+    marginLeft: 8,
+    letterSpacing: 0.2,
+  },
+  vendorInputContainer: {
+    backgroundColor: '#f9fafb',
+    borderRadius: 16,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    borderWidth: 2,
+    borderColor: '#e2e8f0',
+  },
+  vendorInput: {
+    fontSize: 16,
+    fontWeight: '600',
+    color: '#111827',
+    textAlign: 'right',
   },
   modalButton: {
     backgroundColor: '#3b82f6',
